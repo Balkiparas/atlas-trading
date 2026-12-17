@@ -314,6 +314,198 @@ def fetch_whale_trades(pair: str = "XBTUSD", min_usd: float = 25000.0) -> pd.Dat
     return pd.DataFrame(rows).iloc[::-1] if rows else pd.DataFrame()
 
 
+def fetch_kraken_ohlc(pair: str = "XBTUSD", interval: int = 60) -> pd.DataFrame:
+    url = "https://api.kraken.com/0/public/OHLC"
+    resp = requests.get(url, params={"pair": pair, "interval": interval}, timeout=12)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("error"):
+        raise RuntimeError(", ".join(data["error"]))
+    result_key = [k for k in data["result"].keys() if k != "last"][0]
+    raw_rows = data["result"][result_key]
+    if not raw_rows:
+        return pd.DataFrame()
+    records = []
+    for row in raw_rows[:-1]:
+        ts, o, h, l, c, vwap, vol, _count = row[:8]
+        records.append(
+            {
+                "time": datetime.fromtimestamp(float(ts), tz=timezone.utc),
+                "open": float(o),
+                "high": float(h),
+                "low": float(l),
+                "close": float(c),
+                "vwap": float(vwap),
+                "volume": float(vol),
+            }
+        )
+    df = pd.DataFrame(records)
+    if not df.empty:
+        df = df.sort_values("time").reset_index(drop=True)
+    return df
+
+
+def simulate_trades(
+    df: pd.DataFrame,
+    strategy_name: str,
+    vol_mult: float,
+    rr_ratio: float,
+    risk_pct: float,
+    fee_bps: float,
+    starting_balance: float = 10000.0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    work = df.copy().reset_index(drop=True)
+    work["vol_ma20"] = work["volume"].rolling(20).mean()
+    work["ema20"] = work["close"].ewm(span=20, adjust=False).mean()
+    work["ema50"] = work["close"].ewm(span=50, adjust=False).mean()
+
+    trades = []
+    equity = starting_balance
+    equity_points = [{"Time (UTC)": work.loc[0, "time"], "Equity ($)": round(equity, 2)}]
+    fee_rate = fee_bps / 10000.0
+    i = 50
+    n = len(work)
+
+    while i < n - 1:
+        row = work.iloc[i]
+        prev = work.iloc[i - 1]
+        vol_ok = pd.notna(row["vol_ma20"]) and row["vol_ma20"] > 0 and row["volume"] >= (row["vol_ma20"] * vol_mult)
+
+        side = None
+        stop_price = None
+
+        if strategy_name == "VWAP + Volume Spike":
+            if row["close"] > row["vwap"] and row["close"] > row["open"] and vol_ok:
+                side = "BUY"
+                stop_price = min(row["low"], prev["low"])
+            elif row["close"] < row["vwap"] and row["close"] < row["open"] and vol_ok:
+                side = "SELL"
+                stop_price = max(row["high"], prev["high"])
+        elif strategy_name == "Candle Sweep + Reversal":
+            if row["low"] < prev["low"] and row["close"] > prev["low"] and vol_ok:
+                side = "BUY"
+                stop_price = row["low"]
+            elif row["high"] > prev["high"] and row["close"] < prev["high"] and vol_ok:
+                side = "SELL"
+                stop_price = row["high"]
+        elif strategy_name == "EMA 20/50 Trend Pullback":
+            if (
+                row["ema20"] > row["ema50"]
+                and row["low"] <= row["ema20"]
+                and row["close"] > row["ema20"]
+                and vol_ok
+            ):
+                side = "BUY"
+                stop_price = min(row["low"], prev["low"])
+            elif (
+                row["ema20"] < row["ema50"]
+                and row["high"] >= row["ema20"]
+                and row["close"] < row["ema20"]
+                and vol_ok
+            ):
+                side = "SELL"
+                stop_price = max(row["high"], prev["high"])
+
+        if side is None or stop_price is None:
+            i += 1
+            continue
+
+        entry = float(row["close"])
+        risk_dist = (entry - stop_price) if side == "BUY" else (stop_price - entry)
+        if risk_dist <= 0 or (risk_dist / entry) < 0.0005:
+            i += 1
+            continue
+
+        target = entry + (risk_dist * rr_ratio) if side == "BUY" else entry - (risk_dist * rr_ratio)
+        exit_price = float(work.iloc[-1]["close"])
+        exit_idx = n - 1
+        outcome = "Open/EOD"
+
+        for j in range(i + 1, n):
+            bar = work.iloc[j]
+            if side == "BUY":
+                hit_sl = bar["low"] <= stop_price
+                hit_tp = bar["high"] >= target
+            else:
+                hit_sl = bar["high"] >= stop_price
+                hit_tp = bar["low"] <= target
+
+            if hit_sl and hit_tp:
+                exit_price = stop_price
+                exit_idx = j
+                outcome = "SL (tie)"
+                break
+            if hit_sl:
+                exit_price = stop_price
+                exit_idx = j
+                outcome = "SL"
+                break
+            if hit_tp:
+                exit_price = target
+                exit_idx = j
+                outcome = "TP"
+                break
+
+        risk_dollars = equity * (risk_pct / 100.0)
+        units = risk_dollars / risk_dist
+        gross_pnl = (exit_price - entry) * units if side == "BUY" else (entry - exit_price) * units
+        fees = (entry + exit_price) * units * fee_rate
+        net_pnl = gross_pnl - fees
+        equity += net_pnl
+
+        trades.append(
+            {
+                "Entry (UTC)": row["time"].strftime("%Y-%m-%d %H:%M"),
+                "Exit (UTC)": work.iloc[exit_idx]["time"].strftime("%Y-%m-%d %H:%M"),
+                "Side": side,
+                "Entry": round(entry, 2),
+                "Stop": round(stop_price, 2),
+                "Target": round(target, 2),
+                "Exit": round(exit_price, 2),
+                "Result": outcome,
+                "Net PnL ($)": round(net_pnl, 2),
+                "Equity ($)": round(equity, 2),
+            }
+        )
+        equity_points.append(
+            {"Time (UTC)": work.iloc[exit_idx]["time"], "Equity ($)": round(equity, 2)}
+        )
+        i = exit_idx + 1
+
+    return pd.DataFrame(trades), pd.DataFrame(equity_points)
+
+
+def compute_backtest_metrics(trades_df: pd.DataFrame, starting_balance: float = 10000.0) -> dict:
+    if trades_df.empty:
+        return {
+            "count": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "net_pnl": 0.0,
+            "max_dd_pct": 0.0,
+        }
+    pnl = trades_df["Net PnL ($)"]
+    wins = pnl[pnl > 0]
+    losses = pnl[pnl < 0]
+    gross_win = float(wins.sum())
+    gross_loss = abs(float(losses.sum()))
+    if gross_loss > 0:
+        pf = gross_win / gross_loss
+    else:
+        pf = float("inf") if gross_win > 0 else 0.0
+
+    eq_series = pd.concat([pd.Series([starting_balance]), trades_df["Equity ($)"]], ignore_index=True)
+    peak = eq_series.cummax()
+    dd_pct = ((eq_series - peak) / peak) * 100.0
+    return {
+        "count": len(trades_df),
+        "win_rate": (len(wins) / len(trades_df)) * 100.0,
+        "profit_factor": pf,
+        "net_pnl": float(pnl.sum()),
+        "max_dd_pct": abs(float(dd_pct.min())),
+    }
+
+
 st.sidebar.title("ATLAS")
 st.sidebar.caption("Demo Mode • Personal Research Build")
 if st.secrets.get("GEMINI_API_KEY", "").strip():
@@ -324,7 +516,7 @@ st.sidebar.caption(f"Storage: {st.session_state.get('storage_mode', 'Local File'
 
 page = st.sidebar.radio(
     "Navigation",
-    ["Overview", "Strategy Lab", "Whale Feed", "Atlas Coach"],
+    ["Overview", "Strategy Lab", "Backtester", "Whale Feed", "Atlas Coach"],
 )
 if st.sidebar.button("Log out"):
     st.session_state["admin_authenticated"] = False
@@ -338,7 +530,7 @@ if page == "Overview":
     c3.metric("Queued Strategies", str(len(st.session_state.strategies)))
     c4.metric("Execution Mode", "Paper Only", "Safe")
     st.info(
-        "Pairs and rules are intentionally unlocked. Drop ideas in Strategy Lab for Gemini rule reviews or scan fills in Whale Feed."
+        "Drop ideas in Strategy Lab for Gemini reviews, test rules on past candles in Backtester, or scan fills in Whale Feed."
     )
 
 elif page == "Strategy Lab":
@@ -390,6 +582,80 @@ elif page == "Strategy Lab":
                 st.session_state.strategies.pop(idx)
                 save_atlas_state(st.session_state.strategies, st.session_state.coach_log)
                 st.rerun()
+
+elif page == "Backtester":
+    st.title("Historical Backtester (Kraken Public OHLC)")
+    st.caption(
+        "Splits recent closed candles into 70% In-Sample and 30% Out-of-Sample so you can check whether rules hold up on unseen bars. "
+        "Same-candle stop/target ties conservatively count as Stop-Loss."
+    )
+    c1, c2, c3 = st.columns(3)
+    pair = c1.selectbox("Pair (Kraken Public Feed)", ["XBTUSD", "ETHUSD", "SOLUSD"])
+    tf_label = c2.selectbox("Timeframe", ["15m", "1H", "4H", "1D"], index=1)
+    strategy_name = c3.selectbox(
+        "Rule Template",
+        ["VWAP + Volume Spike", "Candle Sweep + Reversal", "EMA 20/50 Trend Pullback"],
+    )
+
+    p1, p2, p3, p4 = st.columns(4)
+    vol_mult = p1.number_input("Volume vs 20-bar Avg (x)", min_value=0.5, max_value=5.0, value=1.2, step=0.1)
+    rr_ratio = p2.number_input("Risk-to-Reward (R)", min_value=1.0, max_value=5.0, value=2.0, step=0.25)
+    risk_pct = p3.number_input("Risk per Trade (%)", min_value=0.25, max_value=2.0, value=0.5, step=0.25)
+    fee_bps = p4.number_input("Fee + Slippage per Side (bps)", min_value=0.0, max_value=50.0, value=6.0, step=1.0)
+
+    tf_map = {"15m": 15, "1H": 60, "4H": 240, "1D": 1440}
+
+    if st.button("Run Backtest (70/30 Split)"):
+        with st.spinner("Fetching closed candles and running simulation..."):
+            try:
+                candles = fetch_kraken_ohlc(pair=pair, interval=tf_map[tf_label])
+                if len(candles) < 120:
+                    st.warning("Not enough closed candles returned for a reliable 70/30 split.")
+                else:
+                    split_idx = int(len(candles) * 0.7)
+                    in_sample = candles.iloc[:split_idx].reset_index(drop=True)
+                    out_sample = candles.iloc[split_idx:].reset_index(drop=True)
+
+                    is_trades, is_eq = simulate_trades(
+                        in_sample, strategy_name, vol_mult, rr_ratio, risk_pct, fee_bps
+                    )
+                    oos_trades, oos_eq = simulate_trades(
+                        out_sample, strategy_name, vol_mult, rr_ratio, risk_pct, fee_bps
+                    )
+
+                    is_m = compute_backtest_metrics(is_trades)
+                    oos_m = compute_backtest_metrics(oos_trades)
+
+                    def fmt_pf(val: float) -> str:
+                        return "∞" if val == float("inf") else f"{val:.2f}"
+
+                    st.subheader("In-Sample (First 70% of Bars)")
+                    m1, m2, m3, m4, m5 = st.columns(5)
+                    m1.metric("Trades", str(is_m["count"]))
+                    m2.metric("Win Rate", f"{is_m['win_rate']:.1f}%")
+                    m3.metric("Profit Factor", fmt_pf(is_m["profit_factor"]))
+                    m4.metric("Net PnL", f"${is_m['net_pnl']:,.2f}")
+                    m5.metric("Max Drawdown", f"{is_m['max_dd_pct']:.2f}%")
+
+                    st.subheader("Out-of-Sample (Unseen Final 30% of Bars)")
+                    o1, o2, o3, o4, o5 = st.columns(5)
+                    o1.metric("Trades", str(oos_m["count"]))
+                    o2.metric("Win Rate", f"{oos_m['win_rate']:.1f}%")
+                    o3.metric("Profit Factor", fmt_pf(oos_m["profit_factor"]))
+                    o4.metric("Net PnL", f"${oos_m['net_pnl']:,.2f}")
+                    o5.metric("Max Drawdown", f"{oos_m['max_dd_pct']:.2f}%")
+
+                    if not oos_eq.empty:
+                        st.caption("Out-of-Sample Equity Curve ($10,000 Demo Start)")
+                        st.line_chart(oos_eq.set_index("Time (UTC)")["Equity ($)"])
+
+                    if not oos_trades.empty:
+                        st.caption("Out-of-Sample Simulated Trade Log")
+                        st.dataframe(oos_trades, use_container_width=True)
+                    else:
+                        st.info("Zero out-of-sample trades matched those filter settings. Try lowering the volume multiplier.")
+            except Exception as exc:
+                st.error(f"Backtest failed: {exc}")
 
 elif page == "Whale Feed":
     st.title("Whale Buy / Sell Scanner (Kraken Public Trades)")
