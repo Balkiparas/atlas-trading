@@ -1,5 +1,8 @@
+import base64
 from datetime import datetime, timezone
 import hmac
+import json
+from pathlib import Path
 import time
 import pandas as pd
 import requests
@@ -61,19 +64,123 @@ def require_admin_login() -> bool:
 if not require_admin_login():
     st.stop()
 
-if "strategies" not in st.session_state:
-    st.session_state.strategies = [
-        {"idea": "VWAP + Volume Spike (1H)", "status": "Queued", "ai_review": ""},
-        {"idea": "Session Range Sweep + Reversal", "status": "Queued", "ai_review": ""},
-    ]
+LOCAL_STATE_PATH = Path("atlas_state.json")
 
-if "coach_log" not in st.session_state:
-    st.session_state.coach_log = [
-        {
-            "role": "Atlas",
-            "text": "Command center online. Demo mode active—protect your daily risk cap first.",
+DEFAULT_STRATEGIES = [
+    {"idea": "VWAP + Volume Spike (1H)", "status": "Queued", "ai_review": ""},
+    {"idea": "Session Range Sweep + Reversal", "status": "Queued", "ai_review": ""},
+]
+
+DEFAULT_COACH_LOG = [
+    {
+        "role": "Atlas",
+        "text": "Command center online. Demo mode active—protect your daily risk cap first.",
+    }
+]
+
+
+def get_github_store_config() -> dict | None:
+    token = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
+    if not token:
+        return None
+    repo = str(st.secrets.get("GITHUB_REPO", "Balkiparas/atlas-trading")).strip()
+    branch = str(st.secrets.get("GITHUB_BRANCH", "main")).strip() or "main"
+    path = str(st.secrets.get("GITHUB_STATE_PATH", "atlas_state.json")).strip() or "atlas_state.json"
+    return {"token": token, "repo": repo, "branch": branch, "path": path}
+
+
+def load_atlas_state() -> tuple[list[dict], list[dict], str, str | None]:
+    cfg = get_github_store_config()
+    if cfg:
+        url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['path']}"
+        headers = {
+            "Authorization": f"Bearer {cfg['token']}",
+            "Accept": "application/vnd.github+json",
         }
-    ]
+        try:
+            resp = requests.get(url, headers=headers, params={"ref": cfg["branch"]}, timeout=12)
+            if resp.status_code == 200:
+                payload = resp.json()
+                raw = base64.b64decode(payload["content"]).decode("utf-8")
+                parsed = json.loads(raw)
+                strategies = parsed.get("strategies", DEFAULT_STRATEGIES)
+                coach_log = parsed.get("coach_log", DEFAULT_COACH_LOG)
+                return strategies, coach_log, "GitHub Sync", payload.get("sha")
+            if resp.status_code == 404:
+                return list(DEFAULT_STRATEGIES), list(DEFAULT_COACH_LOG), "GitHub Sync", None
+        except Exception as exc:
+            st.warning(f"GitHub load fell back to local file: {exc}")
+
+    if LOCAL_STATE_PATH.exists():
+        try:
+            parsed = json.loads(LOCAL_STATE_PATH.read_text(encoding="utf-8"))
+            strategies = parsed.get("strategies", DEFAULT_STRATEGIES)
+            coach_log = parsed.get("coach_log", DEFAULT_COACH_LOG)
+            return strategies, coach_log, "Local File", None
+        except Exception:
+            pass
+
+    return list(DEFAULT_STRATEGIES), list(DEFAULT_COACH_LOG), "Local File", None
+
+
+def save_atlas_state(strategies: list[dict], coach_log: list[dict]) -> None:
+    data_obj = {
+        "updated_utc": datetime.now(tz=timezone.utc).isoformat(),
+        "strategies": strategies,
+        "coach_log": coach_log,
+    }
+    serialized = json.dumps(data_obj, indent=2, ensure_ascii=False)
+    try:
+        LOCAL_STATE_PATH.write_text(serialized, encoding="utf-8")
+    except Exception:
+        pass
+
+    cfg = get_github_store_config()
+    if not cfg:
+        st.session_state["storage_mode"] = "Local File"
+        return
+
+    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['path']}"
+    headers = {
+        "Authorization": f"Bearer {cfg['token']}",
+        "Accept": "application/vnd.github+json",
+    }
+    sha = st.session_state.get("github_state_sha")
+    if not sha:
+        try:
+            check = requests.get(url, headers=headers, params={"ref": cfg["branch"]}, timeout=10)
+            if check.status_code == 200:
+                sha = check.json().get("sha")
+        except Exception:
+            pass
+
+    body = {
+        "message": "Atlas auto-save strategies and coach notes",
+        "content": base64.b64encode(serialized.encode("utf-8")).decode("ascii"),
+        "branch": cfg["branch"],
+    }
+    if sha:
+        body["sha"] = sha
+
+    try:
+        put_resp = requests.put(url, headers=headers, json=body, timeout=15)
+        if put_resp.ok:
+            new_sha = put_resp.json().get("content", {}).get("sha")
+            st.session_state["github_state_sha"] = new_sha
+            st.session_state["storage_mode"] = "GitHub Sync"
+        else:
+            st.warning(f"Saved locally, but GitHub sync returned {put_resp.status_code}: {put_resp.text[:180]}")
+    except Exception as exc:
+        st.warning(f"Saved locally, but GitHub sync failed: {exc}")
+
+
+if "state_initialized" not in st.session_state:
+    init_strategies, init_coach, mode, sha = load_atlas_state()
+    st.session_state.strategies = init_strategies
+    st.session_state.coach_log = init_coach
+    st.session_state["storage_mode"] = mode
+    st.session_state["github_state_sha"] = sha
+    st.session_state["state_initialized"] = True
 
 
 def get_model_candidates() -> list[str]:
@@ -213,6 +320,7 @@ if st.secrets.get("GEMINI_API_KEY", "").strip():
     st.sidebar.caption("Gemini API: Key Configured")
 else:
     st.sidebar.caption("Gemini API: Missing Secret")
+st.sidebar.caption(f"Storage: {st.session_state.get('storage_mode', 'Local File')}")
 
 page = st.sidebar.radio(
     "Navigation",
@@ -253,6 +361,7 @@ elif page == "Strategy Lab":
             st.session_state.strategies.append(
                 {"idea": clean_idea, "status": status, "ai_review": ai_review}
             )
+            save_atlas_state(st.session_state.strategies, st.session_state.coach_log)
 
     summary_rows = [
         {"idea": item["idea"], "status": item["status"]}
@@ -267,14 +376,20 @@ elif page == "Strategy Lab":
                 st.markdown(item["ai_review"])
             else:
                 st.caption("No Gemini review yet.")
-            if st.button("Run / Refresh Gemini Review", key=f"review_btn_{idx}"):
+            col_a, col_b = st.columns([2, 1])
+            if col_a.button("Run / Refresh Gemini Review", key=f"review_btn_{idx}"):
                 with st.spinner("Analyzing strategy rules..."):
                     try:
                         item["ai_review"] = review_strategy_with_gemini(item["idea"])
                         item["status"] = "Reviewed"
+                        save_atlas_state(st.session_state.strategies, st.session_state.coach_log)
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Could not generate Gemini review: {exc}")
+            if col_b.button("Delete Strategy", key=f"delete_btn_{idx}"):
+                st.session_state.strategies.pop(idx)
+                save_atlas_state(st.session_state.strategies, st.session_state.coach_log)
+                st.rerun()
 
 elif page == "Whale Feed":
     st.title("Whale Buy / Sell Scanner (Kraken Public Trades)")
@@ -307,6 +422,7 @@ elif page == "Atlas Coach":
                     reply = chat_with_atlas_coach(clean_note)
                     st.session_state.coach_log.append({"role": "You", "text": clean_note})
                     st.session_state.coach_log.append({"role": "Atlas", "text": reply})
+                    save_atlas_state(st.session_state.strategies, st.session_state.coach_log)
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Could not reach Gemini API: {exc}")
