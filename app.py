@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import hmac
+import time
 import pandas as pd
 import requests
 import streamlit as st
@@ -75,39 +76,73 @@ if "coach_log" not in st.session_state:
     ]
 
 
+def get_model_candidates() -> list[str]:
+    primary = (
+        str(st.secrets.get("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
+        or "gemini-3.5-flash-lite"
+    )
+    raw_fallbacks = str(
+        st.secrets.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite")
+    )
+    candidates = [primary]
+    for item in raw_fallbacks.split(","):
+        name = item.strip()
+        if name and name not in candidates:
+            candidates.append(name)
+    return candidates
+
+
 def call_gemini(prompt: str, system_instruction: str) -> str:
     api_key = st.secrets.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError(
             "GEMINI_API_KEY is missing. Add GEMINI_API_KEY in Streamlit Cloud under Settings -> Secrets."
         )
-    model = (
-        str(st.secrets.get("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
-        or "gemini-3.5-flash-lite"
-    )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.4},
     }
-    resp = requests.post(
-        url,
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json=payload,
-        timeout=30,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
-    data = resp.json()
-    candidates = data.get("candidates", [])
-    if not candidates:
-        raise RuntimeError("Gemini returned no candidates.")
-    parts = candidates[0].get("content", {}).get("parts", [])
-    text = "".join(part.get("text", "") for part in parts).strip()
-    if not text:
-        raise RuntimeError("Gemini returned an empty response.")
-    return text
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    retryable_codes = {429, 500, 502, 503, 504}
+    last_error = "Unknown Gemini API error."
+
+    for model in get_model_candidates():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=30)
+            except requests.RequestException as exc:
+                last_error = f"{model} network error: {exc}"
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                break
+
+            if resp.ok:
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if not candidates:
+                    last_error = f"{model} returned no candidates."
+                    break
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "".join(part.get("text", "") for part in parts).strip()
+                if text:
+                    return text
+                last_error = f"{model} returned an empty response."
+                break
+
+            last_error = f"Gemini API error ({resp.status_code}) on {model}: {resp.text[:250]}"
+            if resp.status_code in retryable_codes:
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                break
+            if resp.status_code == 404:
+                break
+            raise RuntimeError(last_error)
+
+    raise RuntimeError(last_error)
 
 
 def review_strategy_with_gemini(idea: str) -> str:
@@ -117,11 +152,17 @@ def review_strategy_with_gemini(idea: str) -> str:
         "Never promise or guarantee profits."
     )
     user_prompt = (
-        f"Strategy idea: {idea}\n\n"
-        "Respond concisely with these four headings:\n"
-        "1. Structured Rules (Symbol/Timeframe, Entry Trigger, Volume/Context Filter, Stop-Loss, Take-Profit, Session)\n"
-        "2. Weak Links & Failure Modes (spread, slippage, chop, news spikes)\n"
-        "3. One Single Improvement to Test First\n"
+        f"Strategy idea: {idea}
+
+"
+        "Respond concisely with these four headings:
+"
+        "1. Structured Rules (Symbol/Timeframe, Entry Trigger, Volume/Context Filter, Stop-Loss, Take-Profit, Session)
+"
+        "2. Weak Links & Failure Modes (spread, slippage, chop, news spikes)
+"
+        "3. One Single Improvement to Test First
+"
         "4. Out-of-Sample Check (how to test on unseen dates)"
     )
     return call_gemini(user_prompt, system_prompt)
@@ -133,13 +174,18 @@ def chat_with_atlas_coach(user_note: str) -> str:
         "Keep the user anchored to hard risk limits (max 2.0% daily risk cap, paper/demo mode only, no revenge trading). "
         "Keep replies concise, honest, and practical. Never promise profits."
     )
-    recent_history = "\n".join(
+    recent_history = "
+".join(
         f"{m['role']}: {m['text']}" for m in st.session_state.coach_log[-8:]
     )
     queued = ", ".join(s["idea"] for s in st.session_state.strategies) or "None"
     prompt = (
-        f"Queued strategies: {queued}\n"
-        f"Recent conversation:\n{recent_history}\n\n"
+        f"Queued strategies: {queued}
+"
+        f"Recent conversation:
+{recent_history}
+
+"
         f"Latest message from user: {user_note}"
     )
     return call_gemini(prompt, system_prompt)
