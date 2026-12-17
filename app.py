@@ -152,17 +152,11 @@ def review_strategy_with_gemini(idea: str) -> str:
         "Never promise or guarantee profits."
     )
     user_prompt = (
-        f"Strategy idea: {idea}
-
-"
-        "Respond concisely with these four headings:
-"
-        "1. Structured Rules (Symbol/Timeframe, Entry Trigger, Volume/Context Filter, Stop-Loss, Take-Profit, Session)
-"
-        "2. Weak Links & Failure Modes (spread, slippage, chop, news spikes)
-"
-        "3. One Single Improvement to Test First
-"
+        f"Strategy idea: {idea}\n\n"
+        "Respond concisely with these four headings:\n"
+        "1. Structured Rules (Symbol/Timeframe, Entry Trigger, Volume/Context Filter, Stop-Loss, Take-Profit, Session)\n"
+        "2. Weak Links & Failure Modes (spread, slippage, chop, news spikes)\n"
+        "3. One Single Improvement to Test First\n"
         "4. Out-of-Sample Check (how to test on unseen dates)"
     )
     return call_gemini(user_prompt, system_prompt)
@@ -174,18 +168,13 @@ def chat_with_atlas_coach(user_note: str) -> str:
         "Keep the user anchored to hard risk limits (max 2.0% daily risk cap, paper/demo mode only, no revenge trading). "
         "Keep replies concise, honest, and practical. Never promise profits."
     )
-    recent_history = "
-".join(
+    recent_history = "\n".join(
         f"{m['role']}: {m['text']}" for m in st.session_state.coach_log[-8:]
     )
     queued = ", ".join(s["idea"] for s in st.session_state.strategies) or "None"
     prompt = (
-        f"Queued strategies: {queued}
-"
-        f"Recent conversation:
-{recent_history}
-
-"
+        f"Queued strategies: {queued}\n"
+        f"Recent conversation:\n{recent_history}\n\n"
         f"Latest message from user: {user_note}"
     )
     return call_gemini(prompt, system_prompt)
