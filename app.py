@@ -85,11 +85,12 @@ elif page == "Strategy Lab":
                         usr_msg = f"Strategy: {idea.strip()}\n\nGive 4 short sections: 1. Testable Rules 2. Weak Links 3. Single Tweak to Test 4. Out-of-Sample Check."
                         entry["review"] = call_gemini(usr_msg, sys_msg)
                         entry["status"] = "Reviewed"
-                except Exception as exc:
-                    st.error(f"Gemini review error: {exc}")
-            st.session_state.strategies.append(entry)
+                           except Exception as exc:
+                reply = f"Gemini hiccup ({exc}). Protect your 2.0% daily risk cap and try again."
+            st.session_state.coach_log.append({"role": "Atlas", "text": reply})
             save_persistent_state()
             st.rerun()
+
     st.dataframe(pd.DataFrame([{"Idea": s["idea"], "Status": s["status"]} for s in st.session_state.strategies]), use_container_width=True)
     for idx, strat in enumerate(st.session_state.strategies):
         with st.expander(f"{idx + 1}. {strat['idea']} ({strat['status']})"):
