@@ -32,12 +32,16 @@ def get_secret(key: str, default: str = "") -> str:
     return os.getenv(key, default).strip()
 
 
+def _github_url(repo: str) -> str:
+    return "https://github.com" + f"/repos/{repo}/contents/{STATE_FILE}"
+
+
 def load_persistent_state() -> tuple[dict[str, Any], str]:
     token = get_secret("GITHUB_TOKEN")
     repo = get_secret("GITHUB_REPO", "Balkiparas/atlas-trading")
     branch = get_secret("GITHUB_BRANCH", "main")
     if token and repo:
-        url = f"https://github.com{repo}/contents/{STATE_FILE}"
+        url = _github_url(repo)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
         try:
             resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=10)
@@ -71,7 +75,7 @@ def save_persistent_state() -> None:
     repo = get_secret("GITHUB_REPO", "Balkiparas/atlas-trading")
     branch = get_secret("GITHUB_BRANCH", "main")
     if token and repo:
-        url = f"https://github.com{repo}/contents/{STATE_FILE}"
+        url = _github_url(repo)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
         sha = st.session_state.get("github_file_sha", "")
         if not sha:
@@ -113,7 +117,7 @@ def call_gemini(prompt: str, system_instruction: str) -> str:
     models = list(dict.fromkeys([primary] + [m.strip() for m in fb_raw.split(",") if m.strip()]))
     last_err = "Unknown Gemini error"
     for model_name in models:
-        url = f"https://googleapis.com{model_name}:generateContent?key={api_key}"
+        url = "https://googleapis.com" + f"/v1beta/models/{model_name}:generateContent?key={api_key}"
         body = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -145,7 +149,8 @@ def call_gemini(prompt: str, system_instruction: str) -> str:
 
 
 def fetch_whale_trades(pair: str = "XBTUSD", min_usd: float = 25000.0) -> pd.DataFrame:
-    resp = requests.get(f"https://kraken.com{pair}", timeout=10)
+    url = "https://kraken.com" + f"/0/public/Trades?pair={pair}"
+    resp = requests.get(url, timeout=10)
     resp.raise_for_status()
     data = resp.json()
     if data.get("error"):
