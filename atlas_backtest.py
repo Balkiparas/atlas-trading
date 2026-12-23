@@ -5,7 +5,7 @@ import requests
 
 
 def fetch_kraken_ohlc(pair: str = "XBTUSD", interval: int = 60) -> pd.DataFrame:
-          host = chr(46).join(["api", "kraken", "com"])
+    host = chr(46).join(["api", "kraken", "com"])
     url = f"https://{host}/0/public/OHLC?pair={pair}&interval={interval}"
     resp = requests.get(url, timeout=12)
     resp.raise_for_status()
@@ -51,6 +51,7 @@ def parse_uploaded_ohlcv(uploaded_file: Any) -> pd.DataFrame:
     if len(out) < 60:
         raise ValueError(f"Need at least 60 valid bars (found {len(out)}).")
     return out
+
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
@@ -152,4 +153,3 @@ def run_backtest_slice(df: pd.DataFrame, template: str, rr: float, atr_m: float,
         "Ending Equity ($)": round(equity, 2),
     }
     return summary, t_df, e_df
-
