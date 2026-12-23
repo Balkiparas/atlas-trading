@@ -67,3 +67,130 @@ def _render_strategy_lab() -> None:
                 st.session_state.strategies.pop(idx)
                 save_persistent_state()
                 st.rerun()
+
+
+def _render_backtester() -> None:
+    st.title("Historical Strategy Backtester")
+    st.caption("70% In-Sample / 30% Out-of-Sample • Next-bar open entry • Conservative SL-first tie rule")
+    source = st.radio("Data Source", ["Kraken Public OHLC", "CSV Upload (MT5 / TradingView / Custom)"], horizontal=True)
+    uploaded_csv, pair, tf_label = None, "XBTUSD", "1H"
+    tf_map = {"15m": 15, "1H": 60, "4H": 240, "1D": 1440}
+    if source == "Kraken Public OHLC":
+        c1, c2 = st.columns(2)
+        pair = c1.selectbox("Pair", ["XBTUSD", "ETHUSD", "SOLUSD"])
+        tf_label = c2.selectbox("Timeframe", ["15m", "1H", "4H", "1D"], index=1)
+    else:
+        uploaded_csv = st.file_uploader("Upload OHLCV CSV (MT5 Export Bars or standard CSV)", type=["csv", "txt"])
+    p1, p2, p3, p4 = st.columns(4)
+    template = p1.selectbox("Rule Template", ["VWAP + Volume Spike", "Candle Sweep + Reversal", "EMA 20/50 Trend Pullback"])
+    rr_ratio = p2.number_input("Reward : Risk", min_value=0.5, max_value=6.0, value=2.0, step=0.25)
+    atr_mult = p3.number_input("Stop (ATR Mult)", min_value=0.5, max_value=4.0, value=1.5, step=0.25)
+    risk_pct = p4.number_input("Risk / Trade (%)", min_value=0.25, max_value=2.0, value=1.0, step=0.25)
+    fee_bps = st.number_input("Fee + Slippage per Side (bps)", min_value=0.0, max_value=50.0, value=5.0, step=1.0)
+    if st.button("Run Backtest"):
+        try:
+            with st.spinner("Running backtest..."):
+                if source == "Kraken Public OHLC":
+                    raw_df = fetch_kraken_ohlc(pair=pair, interval=tf_map[tf_label])
+                else:
+                    if uploaded_csv is None:
+                        st.warning("Please upload a CSV file first.")
+                        st.stop()
+                    raw_df = parse_uploaded_ohlcv(uploaded_csv)
+                ind_df = compute_indicators(raw_df)
+                split = int(len(ind_df) * 0.7)
+                is_df, oos_df = ind_df.iloc[:split].reset_index(drop=True), ind_df.iloc[split:].reset_index(drop=True)
+                is_sum, _, _ = run_backtest_slice(is_df, template, float(rr_ratio), float(atr_mult), float(risk_pct), float(fee_bps))
+                oos_sum, oos_trades, oos_eq = run_backtest_slice(oos_df, template, float(rr_ratio), float(atr_mult), float(risk_pct), float(fee_bps))
+            st.success(f"Tested {len(ind_df)} bars ({len(is_df)} In-Sample / {len(oos_df)} Out-of-Sample).")
+            st.dataframe(pd.DataFrame([{"Split": "In-Sample (70%)", **is_sum}, {"Split": "Out-of-Sample (30%)", **oos_sum}]), use_container_width=True)
+            if not oos_eq.empty:
+                st.subheader("Out-of-Sample Equity Curve ($10,000 Demo Start)")
+                st.line_chart(oos_eq.set_index("time")[["Equity"]])
+            st.subheader("Out-of-Sample Trade Log")
+            st.dataframe(oos_trades, use_container_width=True) if not oos_trades.empty else st.info("No signals triggered in out-of-sample window.")
+        except Exception as exc:
+            st.error(f"Backtest error: {exc}")
+
+
+def _render_whale_feed() -> None:
+    st.title("Whale Buy / Sell Scanner (Kraken Public Trades)")
+    c1, c2 = st.columns(2)
+    pair = c1.selectbox("Public Crypto Pair", ["XBTUSD", "ETHUSD", "SOLUSD"])
+    min_usd = c2.number_input("Minimum Trade Size (USD)", min_value=1000, value=25000, step=5000)
+    if st.button("Scan Recent Trades"):
+        try:
+            df = fetch_whale_trades(pair=pair, min_usd=float(min_usd))
+            st.dataframe(df, use_container_width=True) if not df.empty else st.warning("No trades above that USD threshold in latest batch.")
+        except Exception as exc:
+            st.error(f"Could not fetch feed: {exc}")
+
+
+def _render_coach() -> None:
+    st.title("Atlas Coach")
+    for msg in st.session_state.coach_log:
+        st.markdown(f"**{msg['role']}:** {msg['text']}")
+    with st.form("coach_form", clear_on_submit=True):
+        note = st.text_input("Log a check-in, rule break, or question")
+        if st.form_submit_button("Send") and note.strip():
+            clean = note.strip()
+            st.session_state.coach_log.append({"role": "You", "text": clean})
+            try:
+                with st.spinner("Atlas is thinking..."):
+                    hist = "\n".join(f"{m['role']}: {m['text']}" for m in st.session_state.coach_log[-8:])
+                    sys_msg = "You are Atlas, a direct trading accountability coach. Demo mode is active with a 2.0% daily risk cap. Keep replies under 140 words."
+                    reply = call_gemini(f"Recent chat:\n{hist}\n\nUser: {clean}", sys_msg)
+            except Exception as exc:
+                reply = f"Gemini hiccup ({exc}). Protect your 2.0% daily risk cap and try again."
+            st.session_state.coach_log.append({"role": "Atlas", "text": reply})
+            save_persistent_state()
+            st.rerun()
+
+
+def run_app() -> None:
+    st.set_page_config(page_title="Atlas Command Center", layout="wide")
+    st.markdown(
+        "<style>.stApp{background-color:#0b1118;color:#e5e7eb;}"
+        "section[data-testid='stSidebar']{background-color:#111827;border-right:1px solid #1f2937;}"
+        "div[data-testid='metric-container']{background-color:#131c27;border:1px solid #1f2937;padding:14px 16px;border-radius:10px;}"
+        "div.stButton>button{background-color:#10b981;color:#062118;font-weight:600;border:none;border-radius:8px;}"
+        "div.stButton>button:hover{background-color:#059669;color:#ffffff;}</style>",
+        unsafe_allow_html=True,
+    )
+    expected_pw = get_secret("ADMIN_PASSWORD")
+    if not expected_pw:
+        st.error("ADMIN_PASSWORD missing in Streamlit Secrets.")
+        st.stop()
+    if not st.session_state.get("authenticated", False):
+        st.title("Atlas Admin Login")
+        with st.form("admin_login_form"):
+            entered_pw = st.text_input("Admin Password", type="password")
+            if st.form_submit_button("Unlock Atlas"):
+                if hmac.compare_digest(entered_pw.encode("utf-8"), expected_pw.encode("utf-8")):
+                    st.session_state.authenticated = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect password.")
+        st.stop()
+    if "state_loaded" not in st.session_state:
+        loaded, mode = load_persistent_state()
+        st.session_state.strategies = loaded.get("strategies", DEFAULT_STRATEGIES)
+        st.session_state.coach_log = loaded.get("coach_log", DEFAULT_COACH_LOG)
+        st.session_state.storage_mode = mode
+        st.session_state.state_loaded = True
+    st.sidebar.title("ATLAS")
+    st.sidebar.caption("Demo Mode • Personal Research Build")
+    st.sidebar.caption("Gemini API: Key Configured" if get_secret("GEMINI_API_KEY") else "Gemini API: Missing Key")
+    st.sidebar.caption(f"Storage: {st.session_state.get('storage_mode', 'Session Only')}")
+    page = st.sidebar.radio("Navigation", ["Overview", "Strategy Lab", "Backtester", "Whale Feed", "Atlas Coach"])
+    if st.sidebar.button("Log out"):
+        st.session_state.authenticated = False
+        st.rerun()
+    routes = {
+        "Overview": _render_overview,
+        "Strategy Lab": _render_strategy_lab,
+        "Backtester": _render_backtester,
+        "Whale Feed": _render_whale_feed,
+        "Atlas Coach": _render_coach,
+    }
+    routes[page]()
