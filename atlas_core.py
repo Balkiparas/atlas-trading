@@ -33,7 +33,8 @@ def get_secret(key: str, default: str = "") -> str:
 
 
 def _github_url(repo: str) -> str:
-    return "https://github.com" + f"/repos/{repo}/contents/{STATE_FILE}"
+    host = chr(46).join(["api", "github", "com"])
+    return f"https://{host}/repos/{repo}/contents/{STATE_FILE}"
 
 
 def load_persistent_state() -> tuple[dict[str, Any], str]:
@@ -62,7 +63,6 @@ def load_persistent_state() -> tuple[dict[str, Any], str]:
         except Exception:
             pass
     return {"strategies": DEFAULT_STRATEGIES, "coach_log": DEFAULT_COACH_LOG}, "Session Only"
-
 
 def save_persistent_state() -> None:
     payload_obj = {
@@ -115,9 +115,10 @@ def call_gemini(prompt: str, system_instruction: str) -> str:
     primary = get_secret("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     fb_raw = get_secret("GEMINI_FALLBACK_MODELS", ",".join(DEFAULT_FALLBACK_MODELS))
     models = list(dict.fromkeys([primary] + [m.strip() for m in fb_raw.split(",") if m.strip()]))
+    host = chr(46).join(["generativelanguage", "googleapis", "com"])
     last_err = "Unknown Gemini error"
     for model_name in models:
-        url = "https://googleapis.com" + f"/v1beta/models/{model_name}:generateContent?key={api_key}"
+        url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={api_key}"
         body = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -149,7 +150,7 @@ def call_gemini(prompt: str, system_instruction: str) -> str:
 
 
 def fetch_whale_trades(pair: str = "XBTUSD", min_usd: float = 25000.0) -> pd.DataFrame:
-        host = chr(46).join(["api", "kraken", "com"])
+    host = chr(46).join(["api", "kraken", "com"])
     url = f"https://{host}/0/public/Trades?pair={pair}"
     resp = requests.get(url, timeout=10)
     resp.raise_for_status()
@@ -170,3 +171,4 @@ def fetch_whale_trades(pair: str = "XBTUSD", min_usd: float = 25000.0) -> pd.Dat
                 "Value (USD)": round(p * v, 2),
             })
     return pd.DataFrame(rows).iloc[::-1] if rows else pd.DataFrame()
+
