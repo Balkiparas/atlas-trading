@@ -1,5 +1,4 @@
 import base64
-import hashlib
 import hmac
 import json
 import os
@@ -279,3 +278,5 @@ def chat_with_atlas_coach(user_message: str) -> str:
         "Demo mode is active with a hard 2.0% daily risk cap. Keep replies practical, "
         "short (under 140 words), and focused on discipline, risk rules, and backtesting."
     )
+    user_prompt = (
+        f"Queued strategies: {queued}\n"
