@@ -5,7 +5,8 @@ import requests
 
 
 def fetch_kraken_ohlc(pair: str = "XBTUSD", interval: int = 60) -> pd.DataFrame:
-       url = "https://kraken.com" + f"/0/public/OHLC?pair={pair}&interval={interval}"
+          host = chr(46).join(["api", "kraken", "com"])
+    url = f"https://{host}/0/public/OHLC?pair={pair}&interval={interval}"
     resp = requests.get(url, timeout=12)
     resp.raise_for_status()
     data = resp.json()
