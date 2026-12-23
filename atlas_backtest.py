@@ -23,23 +23,24 @@ def fetch_kraken_ohlc(pair: str = "XBTUSD", interval: int = 60) -> pd.DataFrame:
 def fetch_yahoo_ohlc(ticker: str = "GC=F", interval: str = "1h") -> pd.DataFrame:
     period_map = {"15m": "60d", "1h": "730d", "4h": "730d", "1d": "5y"}
     yf_interval = "1h" if interval == "4h" else interval
-    df = yf.download(ticker, period=period_map[interval], interval=yf_interval, progress=False, auto_adjust=False)
+    df = yf.Ticker(ticker).history(period=period_map[interval], interval=yf_interval, auto_adjust=False)
     if df is None or df.empty:
         raise RuntimeError(f"No data returned from Yahoo Finance for {ticker}.")
-    df = df.reset_index()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [str(c[0]).strip().lower() for c in df.columns]
     else:
         df.columns = [str(c).strip().lower() for c in df.columns]
-    t_col = next((c for c in ["datetime", "date", "index", ""] if c in df.columns), df.columns[0])
-    df["time"] = pd.to_datetime(df[t_col], utc=True)
+    out = pd.DataFrame({"time": pd.to_datetime(df.index, utc=True)})
     for c in ["open", "high", "low", "close"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(1.0) if "volume" in df.columns else 1.0
-    df = df.dropna(subset=["time", "open", "high", "low", "close"]).sort_values("time").drop_duplicates(subset=["time"]).reset_index(drop=True)
+        if c not in df.columns:
+            raise RuntimeError(f"Missing column '{c}' in Yahoo data (found: {list(df.columns)})")
+        out[c] = pd.to_numeric(df[c].values, errors="coerce")
+    out["volume"] = pd.to_numeric(df["volume"].values, errors="coerce") if "volume" in df.columns else 1.0
+    out["volume"] = out["volume"].fillna(1.0)
+    out = out.dropna(subset=["time", "open", "high", "low", "close"]).sort_values("time").drop_duplicates(subset=["time"]).reset_index(drop=True)
     if interval == "4h":
-        df = df.set_index("time").resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna().reset_index()
-    return df.iloc[:-1][["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+        out = out.set_index("time").resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna().reset_index()
+    return out.iloc[:-1][["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
 
 def parse_uploaded_ohlcv(uploaded_file: Any) -> pd.DataFrame:
