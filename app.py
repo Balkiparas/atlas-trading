@@ -216,7 +216,7 @@ def call_gemini(prompt: str, system_instruction: str) -> str:
 
     for model_name in models:
         url = (
-            f"https://googleapis.com"
+            "https://googleapis.com"
             f"{model_name}:generateContent?key={api_key}"
         )
         payload = {
