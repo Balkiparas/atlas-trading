@@ -149,7 +149,8 @@ def call_gemini(prompt: str, system_instruction: str) -> str:
 
 
 def fetch_whale_trades(pair: str = "XBTUSD", min_usd: float = 25000.0) -> pd.DataFrame:
-    url = "https://kraken.com" + f"/0/public/Trades?pair={pair}"
+        host = chr(46).join(["api", "kraken", "com"])
+    url = f"https://{host}/0/public/Trades?pair={pair}"
     resp = requests.get(url, timeout=10)
     resp.raise_for_status()
     data = resp.json()
