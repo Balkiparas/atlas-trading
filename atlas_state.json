@@ -1,5 +1,4 @@
 {
-  "updated_utc": "2026-12-18T14:35:56.056296+00:00",
   "strategies": [
     {
       "idea": "VWAP + Volume Spike (1H)",
@@ -15,12 +14,18 @@
       "idea": "test one strategy of 7 and 33 ema buy on upside crossover and sell on down side crossover",
       "status": "Queued",
       "ai_review": ""
+    },
+    {
+      "idea": "make one strategy for 7/33 ema",
+      "status": "Queued",
+      "review": ""
     }
   ],
   "coach_log": [
     {
       "role": "Atlas",
-      "text": "Command center online. Demo mode active—protect your daily risk cap first."
+      "text": "Command center online. Demo mode active\u2014protect your daily risk cap first."
     }
-  ]
+  ],
+  "updated_utc": "2026-12-23T21:22:24.042138+00:00"
 }
