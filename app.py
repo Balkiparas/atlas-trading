@@ -1,5 +1,9 @@
 import hmac
 import pandas as pd
+from atlas_ui import run_app
+
+run_app()
+
 import streamlit as st
 
 from atlas_core import (
