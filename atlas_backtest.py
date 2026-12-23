@@ -26,12 +26,12 @@ def fetch_yahoo_ohlc(ticker: str = "GC=F", interval: str = "1h") -> pd.DataFrame
     df = yf.download(ticker, period=period_map[interval], interval=yf_interval, progress=False, auto_adjust=False)
     if df is None or df.empty:
         raise RuntimeError(f"No data returned from Yahoo Finance for {ticker}.")
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [c[0].lower() for c in df.columns]
-    else:
-        df.columns = [str(c).lower() for c in df.columns]
     df = df.reset_index()
-    t_col = "datetime" if "datetime" in df.columns else "date"
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [str(c[0]).strip().lower() for c in df.columns]
+    else:
+        df.columns = [str(c).strip().lower() for c in df.columns]
+    t_col = next((c for c in ["datetime", "date", "index", ""] if c in df.columns), df.columns[0])
     df["time"] = pd.to_datetime(df[t_col], utc=True)
     for c in ["open", "high", "low", "close"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
@@ -40,6 +40,7 @@ def fetch_yahoo_ohlc(ticker: str = "GC=F", interval: str = "1h") -> pd.DataFrame
     if interval == "4h":
         df = df.set_index("time").resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna().reset_index()
     return df.iloc[:-1][["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+
 
 def parse_uploaded_ohlcv(uploaded_file: Any) -> pd.DataFrame:
     text = uploaded_file.getvalue().decode("utf-8-sig", errors="replace")
