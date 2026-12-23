@@ -1,61 +1,41 @@
-import base64
 import hmac
-import json
-import os
-import time
-from datetime import datetime, timezone
-from typing import Any
-
-import numpy as np
 import pandas as pd
-import requests
 import streamlit as st
+
+from atlas_core import (
+    DEFAULT_COACH_LOG,
+    DEFAULT_STRATEGIES,
+    call_gemini,
+    fetch_whale_trades,
+    get_secret,
+    load_persistent_state,
+    save_persistent_state,
+)
+from atlas_backtest import (
+    compute_indicators,
+    fetch_kraken_ohlc,
+    parse_uploaded_ohlcv,
+    run_backtest_slice,
+)
 
 st.set_page_config(page_title="Atlas Command Center", layout="wide")
 
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
-RETRYABLE_CODES = {429, 500, 502, 503, 504}
-STATE_FILE = "atlas_state.json"
+st.markdown(
+    "<style>.stApp{background-color:#0b1118;color:#e5e7eb;}"
+    "section[data-testid='stSidebar']{background-color:#111827;border-right:1px solid #1f2937;}"
+    "div[data-testid='metric-container']{background-color:#131c27;border:1px solid #1f2937;padding:14px 16px;border-radius:10px;}"
+    "div.stButton>button{background-color:#10b981;color:#062118;font-weight:600;border:none;border-radius:8px;}"
+    "div.stButton>button:hover{background-color:#059669;color:#ffffff;}</style>",
+    unsafe_allow_html=True,
+)
 
-DEFAULT_STRATEGIES = [
-    {"idea": "VWAP + Volume Spike (1H)", "status": "Queued", "review": ""},
-    {"idea": "Session Range Sweep + Reversal", "status": "Queued", "review": ""},
-]
-DEFAULT_COACH_LOG = [
-    {"role": "Atlas", "text": "Command center online. Demo mode active—protect your daily risk cap first."}
-]
+expected_pw = get_secret("ADMIN_PASSWORD")
+if not expected_pw:
+    st.error("ADMIN_PASSWORD missing in Streamlit Secrets.")
+    st.stop()
 
-
-def get_secret(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return os.getenv(key, default).strip()
-
-
-def apply_dark_theme() -> None:
-    st.markdown(
-        "<style>.stApp{background-color:#0b1118;color:#e5e7eb;}"
-        "section[data-testid='stSidebar']{background-color:#111827;border-right:1px solid #1f2937;}"
-        "div[data-testid='metric-container']{background-color:#131c27;border:1px solid #1f2937;padding:14px 16px;border-radius:10px;}"
-        "div.stButton>button{background-color:#10b981;color:#062118;font-weight:600;border:none;border-radius:8px;}"
-        "div.stButton>button:hover{background-color:#059669;color:#ffffff;}</style>",
-        unsafe_allow_html=True,
-    )
-
-
-def require_admin_login() -> None:
-    expected_pw = get_secret("ADMIN_PASSWORD")
-    if not expected_pw:
-        st.error("ADMIN_PASSWORD missing in Streamlit Secrets. Add ADMIN_PASSWORD under Settings -> Secrets.")
-        st.stop()
-    if st.session_state.get("authenticated", False):
-        return
+if not st.session_state.get("authenticated", False):
     st.title("Atlas Admin Login")
-    st.caption("Personal Research & Paper-Trading Command Center")
     with st.form("admin_login_form"):
         entered_pw = st.text_input("Admin Password", type="password")
         if st.form_submit_button("Unlock Atlas"):
@@ -66,162 +46,137 @@ def require_admin_login() -> None:
                 st.error("Incorrect password.")
     st.stop()
 
+if "state_loaded" not in st.session_state:
+    loaded, mode = load_persistent_state()
+    st.session_state.strategies = loaded.get("strategies", DEFAULT_STRATEGIES)
+    st.session_state.coach_log = loaded.get("coach_log", DEFAULT_COACH_LOG)
+    st.session_state.storage_mode = mode
+    st.session_state.state_loaded = True
 
-def github_config() -> tuple[str, str, str]:
-    return (
-        get_secret("GITHUB_TOKEN"),
-        get_secret("GITHUB_REPO", "Balkiparas/atlas-trading"),
-        get_secret("GITHUB_BRANCH", "main"),
-    )
+st.sidebar.title("ATLAS")
+st.sidebar.caption("Demo Mode • Personal Research Build")
+st.sidebar.caption("Gemini API: Key Configured" if get_secret("GEMINI_API_KEY") else "Gemini API: Missing Key")
+st.sidebar.caption(f"Storage: {st.session_state.get('storage_mode', 'Session Only')}")
+page = st.sidebar.radio("Navigation", ["Overview", "Strategy Lab", "Backtester", "Whale Feed", "Atlas Coach"])
+if st.sidebar.button("Log out"):
+    st.session_state.authenticated = False
+    st.rerun()
 
+if page == "Overview":
+    st.title("Atlas Overview")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Demo Balance", "$10,000.00", "0.0%")
+    c2.metric("Daily Risk Limit", "2.0% Max", "0.0% Used")
+    c3.metric("Queued Strategies", str(len(st.session_state.strategies)))
+    c4.metric("Execution Mode", "Paper Only", "Safe")
+    st.info("Use Strategy Lab for Gemini reviews, Backtester for Kraken or MT5 CSV tests, and Whale Feed for live public fills.")
 
-def load_persistent_state() -> tuple[dict[str, Any], str]:
-    token, repo, branch = github_config()
-    if token and repo:
-        url = f"https://github.com{repo}/contents/{STATE_FILE}"
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-        try:
-            resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=10)
-            if resp.status_code == 200:
-                payload = resp.json()
-                data = json.loads(base64.b64decode(payload["content"]).decode("utf-8"))
-                st.session_state.github_file_sha = payload.get("sha", "")
-                return data, "GitHub Sync"
-            if resp.status_code == 404:
-                st.session_state.github_file_sha = ""
-                return {"strategies": DEFAULT_STRATEGIES, "coach_log": DEFAULT_COACH_LOG}, "GitHub Sync"
-        except Exception:
-            pass
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as fh:
-                return json.load(fh), "Local File"
-        except Exception:
-            pass
-    return {"strategies": DEFAULT_STRATEGIES, "coach_log": DEFAULT_COACH_LOG}, "Session Only"
-
-
-def save_persistent_state() -> None:
-    payload_obj = {
-        "strategies": st.session_state.strategies,
-        "coach_log": st.session_state.coach_log,
-        "updated_utc": datetime.now(timezone.utc).isoformat(),
-    }
-    serialized = json.dumps(payload_obj, indent=2)
-    token, repo, branch = github_config()
-    if token and repo:
-        url = f"https://github.com{repo}/contents/{STATE_FILE}"
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-        sha = st.session_state.get("github_file_sha", "")
-        if not sha:
-            try:
-                chk = requests.get(url, headers=headers, params={"ref": branch}, timeout=10)
-                if chk.status_code == 200:
-                    sha = chk.json().get("sha", "")
-            except Exception:
-                sha = ""
-        body: dict[str, Any] = {
-            "message": "Update Atlas state",
-            "content": base64.b64encode(serialized.encode("utf-8")).decode("ascii"),
-            "branch": branch,
-        }
-        if sha:
-            body["sha"] = sha
-        try:
-            put_resp = requests.put(url, headers=headers, json=body, timeout=12)
-            if put_resp.status_code in (200, 201):
-                st.session_state.github_file_sha = put_resp.json().get("content", {}).get("sha", "")
-                st.session_state.storage_mode = "GitHub Sync"
-                return
-        except Exception:
-            pass
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-        st.session_state.storage_mode = "Local File"
-    except Exception:
-        st.session_state.storage_mode = "Session Only"
-
-
-def call_gemini(prompt: str, system_instruction: str) -> str:
-    api_key = get_secret("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is missing in Streamlit Secrets.")
-    primary = get_secret("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-    fb_raw = get_secret("GEMINI_FALLBACK_MODELS", ",".join(DEFAULT_FALLBACK_MODELS))
-    models = list(dict.fromkeys([primary] + [m.strip() for m in fb_raw.split(",") if m.strip()]))
-    last_err = "Unknown Gemini error"
-    for model_name in models:
-        url = f"https://googleapis.com{model_name}:generateContent?key={api_key}"
-        body = {
-            "systemInstruction": {"parts": [{"text": system_instruction}]},
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
-        }
-        for attempt in range(2):
-            try:
-                resp = requests.post(url, json=body, timeout=25)
-                if resp.status_code == 200:
-                    cands = resp.json().get("candidates", [])
-                    if cands:
-                        parts = cands[0].get("content", {}).get("parts", [])
-                        txt = "".join(p.get("text", "") for p in parts).strip()
-                        if txt:
-                            return txt
-                    raise RuntimeError(f"Empty response from {model_name}.")
-                last_err = f"Gemini error ({resp.status_code}) on {model_name}: {resp.text[:250]}"
-                if resp.status_code in RETRYABLE_CODES and attempt == 0:
-                    time.sleep(1.5)
-                    continue
-                break
-            except requests.RequestException as exc:
-                last_err = f"Network error on {model_name}: {exc}"
-                if attempt == 0:
-                    time.sleep(1.5)
-                    continue
-                break
-    raise RuntimeError(last_err)
-
-
-def review_strategy_with_gemini(idea: str) -> str:
+elif page == "Strategy Lab":
+    st.title("Strategy Lab")
     sys_msg = "You are Atlas, a disciplined trading research assistant. Be concise, structured, and realistic. Never promise profits."
-    usr_msg = f"Strategy idea: {idea}\n\nProvide 4 short sections:\n1. **Testable Rules:** Entry, SL, TP, and session filters.\n2. **Main Weak Links:** Spread, slippage, chop, or overfitting risks.\n3. **Single Tweak to Test First:** ONE concrete parameter or filter change.\n4. **Out-of-Sample Check:** How to validate on unseen dates."
-    return call_gemini(usr_msg, sys_msg)
+    with st.form("add_strategy", clear_on_submit=True):
+        idea = st.text_area("Describe a strategy idea in plain English")
+        auto_rev = st.checkbox("Generate Gemini rule review on add", value=True)
+        if st.form_submit_button("Add to Backtest Queue") and idea.strip():
+            entry = {"idea": idea.strip(), "status": "Queued", "review": ""}
+            if auto_rev:
+                try:
+                    with st.spinner("Reviewing with Gemini..."):
+                        usr_msg = f"Strategy: {idea.strip()}\n\nGive 4 short sections: 1. Testable Rules 2. Weak Links 3. Single Tweak to Test 4. Out-of-Sample Check."
+                        entry["review"] = call_gemini(usr_msg, sys_msg)
+                        entry["status"] = "Reviewed"
+                except Exception as exc:
+                    st.error(f"Gemini review error: {exc}")
+            st.session_state.strategies.append(entry)
+            save_persistent_state()
+            st.rerun()
+    st.dataframe(pd.DataFrame([{"Idea": s["idea"], "Status": s["status"]} for s in st.session_state.strategies]), use_container_width=True)
+    for idx, strat in enumerate(st.session_state.strategies):
+        with st.expander(f"{idx + 1}. {strat['idea']} ({strat['status']})"):
+            st.markdown(strat["review"]) if strat.get("review") else st.caption("No Gemini review yet.")
+            ca, cb = st.columns(2)
+            if ca.button("Run / Refresh Gemini Review", key=f"rev_{idx}"):
+                try:
+                    with st.spinner("Analyzing..."):
+                        usr_msg = f"Strategy: {strat['idea']}\n\nGive 4 short sections: 1. Testable Rules 2. Weak Links 3. Single Tweak to Test 4. Out-of-Sample Check."
+                        st.session_state.strategies[idx]["review"] = call_gemini(usr_msg, sys_msg)
+                        st.session_state.strategies[idx]["status"] = "Reviewed"
+                        save_persistent_state()
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Gemini failed: {exc}")
+            if cb.button("Delete Strategy", key=f"del_{idx}"):
+                st.session_state.strategies.pop(idx)
+                save_persistent_state()
+                st.rerun()
 
+elif page == "Backtester":
+    st.title("Historical Strategy Backtester")
+    st.caption("70% In-Sample / 30% Out-of-Sample • Next-bar open entry • Conservative SL-first tie rule")
+    source = st.radio("Data Source", ["Kraken Public OHLC", "CSV Upload (MT5 / TradingView / Custom)"], horizontal=True)
+    uploaded_csv, pair, tf_label = None, "XBTUSD", "1H"
+    tf_map = {"15m": 15, "1H": 60, "4H": 240, "1D": 1440}
+    if source == "Kraken Public OHLC":
+        c1, c2 = st.columns(2)
+        pair = c1.selectbox("Pair", ["XBTUSD", "ETHUSD", "SOLUSD"])
+        tf_label = c2.selectbox("Timeframe", ["15m", "1H", "4H", "1D"], index=1)
+    else:
+        uploaded_csv = st.file_uploader("Upload OHLCV CSV (MT5 Export Bars or standard CSV)", type=["csv", "txt"])
+    p1, p2, p3, p4 = st.columns(4)
+    template = p1.selectbox("Rule Template", ["VWAP + Volume Spike", "Candle Sweep + Reversal", "EMA 20/50 Trend Pullback"])
+    rr_ratio = p2.number_input("Reward : Risk", min_value=0.5, max_value=6.0, value=2.0, step=0.25)
+    atr_mult = p3.number_input("Stop (ATR Mult)", min_value=0.5, max_value=4.0, value=1.5, step=0.25)
+    risk_pct = p4.number_input("Risk / Trade (%)", min_value=0.25, max_value=2.0, value=1.0, step=0.25)
+    fee_bps = st.number_input("Fee + Slippage per Side (bps)", min_value=0.0, max_value=50.0, value=5.0, step=1.0)
+    if st.button("Run Backtest"):
+        try:
+            with st.spinner("Running backtest..."):
+                if source == "Kraken Public OHLC":
+                    raw_df = fetch_kraken_ohlc(pair=pair, interval=tf_map[tf_label])
+                else:
+                    if uploaded_csv is None:
+                        st.warning("Please upload a CSV file first.")
+                        st.stop()
+                    raw_df = parse_uploaded_ohlcv(uploaded_csv)
+                ind_df = compute_indicators(raw_df)
+                split = int(len(ind_df) * 0.7)
+                is_df, oos_df = ind_df.iloc[:split].reset_index(drop=True), ind_df.iloc[split:].reset_index(drop=True)
+                is_sum, _, _ = run_backtest_slice(is_df, template, float(rr_ratio), float(atr_mult), float(risk_pct), float(fee_bps))
+                oos_sum, oos_trades, oos_eq = run_backtest_slice(oos_df, template, float(rr_ratio), float(atr_mult), float(risk_pct), float(fee_bps))
+            st.success(f"Tested {len(ind_df)} bars ({len(is_df)} In-Sample / {len(oos_df)} Out-of-Sample).")
+            st.dataframe(pd.DataFrame([{"Split": "In-Sample (70%)", **is_sum}, {"Split": "Out-of-Sample (30%)", **oos_sum}]), use_container_width=True)
+            if not oos_eq.empty:
+                st.subheader("Out-of-Sample Equity Curve ($10,000 Demo Start)")
+                st.line_chart(oos_eq.set_index("time")[["Equity"]])
+            st.subheader("Out-of-Sample Trade Log")
+            st.dataframe(oos_trades, use_container_width=True) if not oos_trades.empty else st.info("No signals triggered in out-of-sample window.")
+        except Exception as exc:
+            st.error(f"Backtest error: {exc}")
 
-def chat_with_atlas_coach(user_message: str) -> str:
-    hist = "\n".join(f"{m['role']}: {m['text']}" for m in st.session_state.coach_log[-8:])
-    queued = ", ".join(s["idea"] for s in st.session_state.strategies) or "None"
-    sys_msg = "You are Atlas, a supportive, direct trading accountability coach. Demo mode is active with a hard 2.0% daily risk cap. Keep replies under 140 words."
-    usr_msg = f"Queued strategies: {queued}\nRecent chat:\n{hist}\n\nUser: {user_message}"
-    return call_gemini(usr_msg, sys_msg)
+elif page == "Whale Feed":
+    st.title("Whale Buy / Sell Scanner (Kraken Public Trades)")
+    c1, c2 = st.columns(2)
+    pair = c1.selectbox("Public Crypto Pair", ["XBTUSD", "ETHUSD", "SOLUSD"])
+    min_usd = c2.number_input("Minimum Trade Size (USD)", min_value=1000, value=25000, step=5000)
+    if st.button("Scan Recent Trades"):
+        try:
+            df = fetch_whale_trades(pair=pair, min_usd=float(min_usd))
+            st.dataframe(df, use_container_width=True) if not df.empty else st.warning("No trades above that USD threshold in latest batch.")
+        except Exception as exc:
+            st.error(f"Could not fetch feed: {exc}")
 
-
-def fetch_whale_trades(pair: str = "XBTUSD", min_usd: float = 25000.0) -> pd.DataFrame:
-    resp = requests.get(f"https://kraken.com{pair}", timeout=10)
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("error"):
-        raise RuntimeError(", ".join(data["error"]))
-    r_key = [k for k in data["result"].keys() if k != "last"][0]
-    rows = []
-    for price, volume, ts, side, o_type, *_ in data["result"][r_key]:
-        p, v = float(price), float(volume)
-        if p * v >= min_usd:
-            rows.append({
-                "Time (UTC)": datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%H:%M:%S"),
-                "Side": "BUY" if side == "b" else "SELL",
-                "Type": "Market" if o_type == "m" else "Limit",
-                "Price": round(p, 2),
-                "Size": round(v, 4),
-                "Value (USD)": round(p * v, 2),
-            })
-    return pd.DataFrame(rows).iloc[::-1] if rows else pd.DataFrame()
-
-
-def fetch_kraken_ohlc(pair: str = "XBTUSD", interval: int = 60) -> pd.DataFrame:
-    resp = requests.get(f"https://kraken.com{pair}&interval={interval}", timeout=12)
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("error"):
-        raise RuntimeError(", ".join(data["error"]))
+elif page == "Atlas Coach":
+    st.title("Atlas Coach")
+    for msg in st.session_state.coach_log:
+        st.markdown(f"**{msg['role']}:** {msg['text']}")
+    with st.form("coach_form", clear_on_submit=True):
+        note = st.text_input("Log a check-in, rule break, or question")
+        if st.form_submit_button("Send") and note.strip():
+            clean = note.strip()
+            st.session_state.coach_log.append({"role": "You", "text": clean})
+            try:
+                with st.spinner("Atlas is thinking..."):
+                    hist = "\n".join(f"{m['role']}: {m['text']}" for m in st.session_state.coach_log[-8:])
+                    sys_msg = "You are Atlas, a direct trading accountability coach. Demo mode is active with a 2.0% daily risk cap. Keep replies under 140 words."
+                    reply = call_gemini(f"Recent chat:\n{hist}\n\nUser: {clean}", sys_msg)
+            except Exception as exc:
